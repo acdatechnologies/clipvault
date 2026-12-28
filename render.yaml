@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: clipvault-downloader
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: RAPIDAPI_KEY
+        sync: false
+      - key: RAPIDAPI_HOST
+        sync: false
+      - key: RAPIDAPI_URL
+        sync: false
+      - key: RAPIDAPI_PARAM
+        value: url

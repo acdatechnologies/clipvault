@@ -60,6 +60,9 @@ _INFO_CACHE_TTL = 300.0  # 5 minutes
 _INFO_CACHE_MAX = 200
 
 
+NODE_AVAILABLE = shutil.which("node") is not None
+
+
 def base_ydl_opts(noplaylist: bool = True, socket_timeout: int = 20) -> dict[str, Any]:
     opts: dict[str, Any] = {
         "quiet": True,
@@ -67,6 +70,9 @@ def base_ydl_opts(noplaylist: bool = True, socket_timeout: int = 20) -> dict[str
         "noplaylist": noplaylist,
         "socket_timeout": socket_timeout,
     }
+    if NODE_AVAILABLE:
+        opts["js_runtimes"] = {"node": {}}
+        opts["remote_components"] = ["ejs:github"]
     if COOKIES_FILE is not None and COOKIES_FILE.exists():
         opts["cookiefile"] = str(COOKIES_FILE)
     if PROXY_URL:

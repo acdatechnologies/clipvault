@@ -198,6 +198,7 @@ function renderFormats() {
     if (item.format_id) params.set("format_id", item.format_id);
 
     dlBtn.href = `/api/download?${params.toString()}`;
+    dlBtn.setAttribute("download", "");
     dlBtn.innerHTML = `
       <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
         <path d="M12 3v12" />
@@ -206,6 +207,13 @@ function renderFormats() {
       </svg>
       <span>Download</span>
     `;
+    dlBtn.addEventListener("click", () => {
+      const label = dlBtn.querySelector("span");
+      if (label) {
+        label.textContent = "Preparing...";
+        setTimeout(() => { label.textContent = "Download"; }, 5000);
+      }
+    });
 
     row.appendChild(info);
     row.appendChild(dlBtn);

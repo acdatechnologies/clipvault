@@ -75,9 +75,12 @@ class InfoRequest(BaseModel):
 
 
 def sanitize_filename(name: str, fallback: str = "media") -> str:
-    cleaned = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", (name or "").strip())
+    # Keep ASCII-safe characters so mobile browsers (Android/iOS) always accept Content-Disposition
+    ascii_name = (name or "").encode("ascii", "ignore").decode("ascii")
+    cleaned = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", ascii_name.strip())
+    cleaned = re.sub(r"[^A-Za-z0-9 ._()-]+", "_", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" ._")
-    return (cleaned[:120] or fallback)
+    return (cleaned[:100] or fallback)
 
 
 def validate_public_url(raw_url: str) -> str:
@@ -964,10 +967,15 @@ def _download_media_sync(
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             ydl.download([validated_url])
     except yt_dlp.utils.DownloadError:
-        # Fallback to best combined format if specific format_id is unavailable
+        # Fallback to bestvideo+bestaudio/best so DASH streams (like Instagram) always include audio
         fallback_opts = base_ydl_opts(noplaylist=True, socket_timeout=30)
         fallback_opts["outtmpl"] = out_template
-        fallback_opts["format"] = "best[ext=mp4]/best"
+        if FFMPEG_AVAILABLE:
+            fallback_opts["format"] = "bestvideo+bestaudio/best"
+            fallback_opts["merge_output_format"] = "mp4"
+            fallback_opts["postprocessor_args"] = {"merger": ["-c:v", "copy", "-c:a", "aac", "-movflags", "+faststart"]}
+        else:
+            fallback_opts["format"] = "best[ext=mp4]/best"
         try:
             with yt_dlp.YoutubeDL(fallback_opts) as ydl:
                 ydl.download([validated_url])

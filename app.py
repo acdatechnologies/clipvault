@@ -282,6 +282,7 @@ def parse_ytdlp_info(info: dict[str, Any], platform: str, fallback_url: str) -> 
                 entry_url = entry.get("webpage_url") or entry.get("url") or fallback_url
                 entry_thumb = entry.get("thumbnail")
                 fmts = entry.get("formats") or []
+                has_story_audio = any(f.get("acodec") not in (None, "none") for f in fmts)
                 best_vid = next(
                     (
                         f for f in sorted(fmts, key=lambda x: x.get("height") or 0, reverse=True)
@@ -291,15 +292,24 @@ def parse_ytdlp_info(info: dict[str, Any], platform: str, fallback_url: str) -> 
                 )
                 if best_vid:
                     h = best_vid.get("height")
+                    vid_has_audio = best_vid.get("acodec") not in (None, "none")
+                    if not vid_has_audio and FFMPEG_AVAILABLE and has_story_audio:
+                        story_fmt_id = f"{best_vid['format_id']}+bestaudio[ext=m4a]/{best_vid['format_id']}+bestaudio/best"
+                        story_has_audio = True
+                        story_ext = "mp4"
+                    else:
+                        story_fmt_id = best_vid["format_id"]
+                        story_has_audio = vid_has_audio
+                        story_ext = (best_vid.get("ext") or "mp4").lower()
                     story_videos.append(
                         {
-                            "format_id": best_vid["format_id"],
-                            "ext": (best_vid.get("ext") or "mp4").lower(),
+                            "format_id": story_fmt_id,
+                            "ext": story_ext,
                             "quality": f"Story {idx} ({h}p)" if h else f"Story {idx}",
                             "height": h or 0,
                             "resolution": f"{best_vid.get('width')}x{h}" if best_vid.get("width") and h else f"Story {idx}",
                             "filesize": format_filesize(best_vid.get("filesize") or best_vid.get("filesize_approx")),
-                            "has_audio": best_vid.get("acodec") not in (None, "none"),
+                            "has_audio": story_has_audio,
                             "source_url": entry_url,
                         }
                     )
@@ -377,16 +387,27 @@ def parse_ytdlp_info(info: dict[str, Any], platform: str, fallback_url: str) -> 
             )
 
     # 2. If ffmpeg is available, offer mobile-compatible MP4 (H.264 + AAC) merged streams
+    has_audio_stream = any(f.get("acodec") not in (None, "none") for f in raw_formats)
     if FFMPEG_AVAILABLE:
-        sorted_video_only = sorted(
-            [
+        video_only_candidates = [
+            f for f in raw_formats
+            if f.get("format_id")
+            and f.get("vcodec") not in (None, "none")
+            and f.get("acodec") in (None, "none")
+            and (f.get("height") or 0) >= 360
+            and (f.get("ext") or "").lower() in ("mp4", "webm")
+        ]
+        # Fallback if height metadata is missing/low or ext is non-standard (common on Instagram/mobile clips)
+        if not video_only_candidates:
+            video_only_candidates = [
                 f for f in raw_formats
                 if f.get("format_id")
                 and f.get("vcodec") not in (None, "none")
                 and f.get("acodec") in (None, "none")
-                and (f.get("height") or 0) >= 360
-                and (f.get("ext") or "").lower() in ("mp4", "webm")
-            ],
+                and (f.get("ext") or "").lower() != "mhtml"
+            ]
+        sorted_video_only = sorted(
+            video_only_candidates,
             key=lambda f: (
                 f.get("height") or 0,
                 1 if str(f.get("vcodec") or "").startswith("avc1") else 0,
@@ -397,21 +418,26 @@ def parse_ytdlp_info(info: dict[str, Any], platform: str, fallback_url: str) -> 
         for fmt in sorted_video_only:
             fmt_id = fmt["format_id"]
             height = fmt.get("height") or 0
-            quality_label = f"{height}p"
+            quality_label = f"{height}p" if height else (fmt.get("format_note") or "HD")
             key = (quality_label, "mp4", True)
             if key in seen_video:
                 continue
             seen_video.add(key)
             filesize = fmt.get("filesize") or fmt.get("filesize_approx")
+            merged_fmt_id = (
+                f"{fmt_id}+bestaudio[ext=m4a]/{fmt_id}+bestaudio/best"
+                if has_audio_stream
+                else fmt_id
+            )
             video_formats.append(
                 {
-                    "format_id": f"{fmt_id}+bestaudio[ext=m4a]/bestaudio/best",
+                    "format_id": merged_fmt_id,
                     "ext": "mp4",
-                    "quality": f"{quality_label} HD",
+                    "quality": f"{quality_label} HD" if height else quality_label,
                     "height": height,
-                    "resolution": f"{fmt.get('width')}x{height}" if fmt.get("width") else quality_label,
+                    "resolution": f"{fmt.get('width')}x{height}" if fmt.get("width") and height else quality_label,
                     "filesize": format_filesize(filesize),
-                    "has_audio": True,
+                    "has_audio": has_audio_stream,
                     "fps": fmt.get("fps"),
                 }
             )
@@ -426,19 +452,28 @@ def parse_ytdlp_info(info: dict[str, Any], platform: str, fallback_url: str) -> 
                 continue
             height = fmt.get("height") or 0
             quality_label = f"{height}p" if height else (fmt.get("format_note") or "Video")
-            key = (quality_label, ext, False)
+            vid_has_audio = fmt.get("acodec") not in (None, "none")
+            if not vid_has_audio and FFMPEG_AVAILABLE and has_audio_stream:
+                final_fmt_id = f"{fmt_id}+bestaudio[ext=m4a]/{fmt_id}+bestaudio/best"
+                final_has_audio = True
+                final_ext = "mp4"
+            else:
+                final_fmt_id = fmt_id
+                final_has_audio = vid_has_audio
+                final_ext = ext
+            key = (quality_label, final_ext, final_has_audio)
             if key in seen_video:
                 continue
             seen_video.add(key)
             video_formats.append(
                 {
-                    "format_id": fmt_id,
-                    "ext": ext,
+                    "format_id": final_fmt_id,
+                    "ext": final_ext,
                     "quality": quality_label,
                     "height": height,
                     "resolution": f"{fmt.get('width')}x{height}" if fmt.get("width") and height else quality_label,
                     "filesize": format_filesize(fmt.get("filesize") or fmt.get("filesize_approx")),
-                    "has_audio": fmt.get("acodec") not in (None, "none"),
+                    "has_audio": final_has_audio,
                     "fps": fmt.get("fps"),
                 }
             )
@@ -988,7 +1023,12 @@ def _download_media_sync(
             # Ensure AAC audio + faststart so merged MP4 plays with sound on Android & iOS
             ydl_opts["postprocessor_args"] = {"merger": ["-c:v", "copy", "-c:a", "aac", "-movflags", "+faststart"]}
     else:
-        ydl_opts["format"] = "best[ext=mp4]/best"
+        if FFMPEG_AVAILABLE:
+            ydl_opts["format"] = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best"
+            ydl_opts["merge_output_format"] = "mp4"
+            ydl_opts["postprocessor_args"] = {"merger": ["-c:v", "copy", "-c:a", "aac", "-movflags", "+faststart"]}
+        else:
+            ydl_opts["format"] = "best[ext=mp4]/best"
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -998,7 +1038,7 @@ def _download_media_sync(
         fallback_opts = base_ydl_opts(noplaylist=True, socket_timeout=30)
         fallback_opts["outtmpl"] = out_template
         if FFMPEG_AVAILABLE:
-            fallback_opts["format"] = "bestvideo+bestaudio/best"
+            fallback_opts["format"] = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
             fallback_opts["merge_output_format"] = "mp4"
             fallback_opts["postprocessor_args"] = {"merger": ["-c:v", "copy", "-c:a", "aac", "-movflags", "+faststart"]}
         else:

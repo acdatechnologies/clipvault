@@ -63,16 +63,21 @@ _INFO_CACHE_MAX = 200
 NODE_AVAILABLE = shutil.which("node") is not None
 
 
-def base_ydl_opts(noplaylist: bool = True, socket_timeout: int = 20) -> dict[str, Any]:
+def base_ydl_opts(noplaylist: bool = True, socket_timeout: int = 20, platform: Optional[str] = None) -> dict[str, Any]:
     opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": noplaylist,
         "socket_timeout": socket_timeout,
     }
-    if NODE_AVAILABLE:
-        opts["js_runtimes"] = {"node": {}}
-    opts["remote_components"] = ["ejs:github"]
+    if platform == "youtube":
+        # Avoid spawning Node.js EJS runtime on 512 MB containers (causes OOM) and use lightweight mobile clients
+        opts["js_runtimes"] = {}
+        opts["extractor_args"] = {"youtube": {"player_client": ["android_sdkless", "android_vr"]}}
+    else:
+        if NODE_AVAILABLE:
+            opts["js_runtimes"] = {"node": {}}
+        opts["remote_components"] = ["ejs:github"]
     if COOKIES_FILE is not None and COOKIES_FILE.exists():
         opts["cookiefile"] = str(COOKIES_FILE)
     if PROXY_URL:
@@ -915,7 +920,7 @@ def _extract_info_sync(url: str, platform: str, is_ig_story: bool) -> dict[str, 
         if yt_rapid:
             return yt_rapid
 
-    ydl_opts = base_ydl_opts(noplaylist=not is_ig_story, socket_timeout=20)
+    ydl_opts = base_ydl_opts(noplaylist=not is_ig_story, socket_timeout=20, platform=platform)
     ydl_opts["skip_download"] = True
     ydl_opts["extract_flat"] = False
 
@@ -1022,7 +1027,8 @@ def _download_media_sync(
         )
         return Path(mp3_path)
 
-    ydl_opts = base_ydl_opts(noplaylist=True, socket_timeout=30)
+    platform = detect_platform(validated_url)
+    ydl_opts = base_ydl_opts(noplaylist=True, socket_timeout=30, platform=platform)
     ydl_opts["outtmpl"] = out_template
 
     if (mode == "mp3" or format_id == "mp3_extract") and FFMPEG_AVAILABLE:
@@ -1053,7 +1059,7 @@ def _download_media_sync(
             ydl.download([validated_url])
     except yt_dlp.utils.DownloadError:
         # Fallback to bestvideo+bestaudio/best so DASH streams (like Instagram) always include audio
-        fallback_opts = base_ydl_opts(noplaylist=True, socket_timeout=30)
+        fallback_opts = base_ydl_opts(noplaylist=True, socket_timeout=30, platform=platform)
         fallback_opts["outtmpl"] = out_template
         if FFMPEG_AVAILABLE:
             fallback_opts["format"] = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"

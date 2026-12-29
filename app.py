@@ -352,18 +352,27 @@ def parse_ytdlp_info(info: dict[str, Any], platform: str, fallback_url: str) -> 
                 }
             )
 
-    # 2. If ffmpeg is available, also offer high-res video-only merged with bestaudio
+    # 2. If ffmpeg is available, offer mobile-compatible MP4 (H.264 + AAC) merged streams
     if FFMPEG_AVAILABLE:
-        for fmt in raw_formats:
-            vcodec = fmt.get("vcodec")
-            acodec = fmt.get("acodec")
-            ext = (fmt.get("ext") or "mp4").lower()
-            fmt_id = fmt.get("format_id")
+        sorted_video_only = sorted(
+            [
+                f for f in raw_formats
+                if f.get("format_id")
+                and f.get("vcodec") not in (None, "none")
+                and f.get("acodec") in (None, "none")
+                and (f.get("height") or 0) >= 360
+                and (f.get("ext") or "").lower() in ("mp4", "webm")
+            ],
+            key=lambda f: (
+                f.get("height") or 0,
+                1 if str(f.get("vcodec") or "").startswith("avc1") else 0,
+                1 if (f.get("ext") or "").lower() == "mp4" else 0,
+            ),
+            reverse=True,
+        )
+        for fmt in sorted_video_only:
+            fmt_id = fmt["format_id"]
             height = fmt.get("height") or 0
-            if not fmt_id or not vcodec or vcodec == "none" or (acodec and acodec != "none"):
-                continue
-            if height < 720 or ext not in ("mp4", "webm"):
-                continue
             quality_label = f"{height}p"
             key = (quality_label, "mp4", True)
             if key in seen_video:
@@ -372,7 +381,7 @@ def parse_ytdlp_info(info: dict[str, Any], platform: str, fallback_url: str) -> 
             filesize = fmt.get("filesize") or fmt.get("filesize_approx")
             video_formats.append(
                 {
-                    "format_id": f"{fmt_id}+bestaudio/best",
+                    "format_id": f"{fmt_id}+bestaudio[ext=m4a]/bestaudio",
                     "ext": "mp4",
                     "quality": f"{quality_label} HD",
                     "height": height,
@@ -435,6 +444,20 @@ def parse_ytdlp_info(info: dict[str, Any], platform: str, fallback_url: str) -> 
 
     video_formats.sort(key=lambda x: (x["height"], 1 if x["ext"] == "mp4" else 0), reverse=True)
     audio_formats.sort(key=lambda x: (x["abr"], 1 if x["ext"] == "m4a" else 0), reverse=True)
+
+    # Always offer a clean MP3 audio extraction option when ffmpeg is available
+    if FFMPEG_AVAILABLE and (video_formats or audio_formats):
+        audio_formats.insert(
+            0,
+            {
+                "format_id": "mp3_extract",
+                "ext": "mp3",
+                "quality": "192 kbps MP3",
+                "abr": 192,
+                "filesize": None,
+                "extract_mp3": True,
+            },
+        )
 
     images: list[dict[str, Any]] = []
     if thumbnail:
@@ -563,6 +586,20 @@ def _extract_instagram_rapidapi(url: str) -> Optional[dict[str, Any]]:
     if thumb and not images:
         images.append({"label": "HD Thumbnail / Cover", "ext": "jpg", "url": thumb})
 
+    audio_formats: list[dict[str, Any]] = []
+    if FFMPEG_AVAILABLE and video_formats:
+        audio_formats.append(
+            {
+                "format_id": "mp3_extract",
+                "ext": "mp3",
+                "quality": "192 kbps MP3",
+                "abr": 192,
+                "filesize": None,
+                "direct_url": video_formats[0]["direct_url"],
+                "extract_mp3": True,
+            }
+        )
+
     return {
         "title": title,
         "uploader": "Instagram",
@@ -572,7 +609,7 @@ def _extract_instagram_rapidapi(url: str) -> Optional[dict[str, Any]]:
         "webpage_url": url,
         "ffmpeg_available": FFMPEG_AVAILABLE,
         "video_formats": video_formats[:15],
-        "audio_formats": [],
+        "audio_formats": audio_formats,
         "images": images[:15],
     }
 
@@ -593,6 +630,14 @@ def _extract_info_sync(url: str, platform: str, is_ig_story: bool) -> dict[str, 
             return parsed
     except yt_dlp.utils.DownloadError as exc:
         err_msg = str(exc).lower()
+        if platform == "youtube" and any(k in err_msg for k in ("sign in", "bot", "cookies")):
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "YouTube blocked this server IP with a bot check. "
+                    "Add YouTube cookies to 'cookies.txt' (or Render Secret Files) to enable YouTube on cloud servers."
+                ),
+            )
         if platform == "instagram" and any(
             k in err_msg for k in ("login", "cookies", "sign in", "rate-limit", "empty media")
         ):
@@ -609,21 +654,51 @@ def _extract_info_sync(url: str, platform: str, is_ig_story: bool) -> dict[str, 
         return extract_og_fallback(url, platform)
 
 
-def _download_media_sync(validated_url: str, format_id: Optional[str], temp_dir: str) -> Path:
+def _download_media_sync(validated_url: str, format_id: Optional[str], temp_dir: str, mode: str = "media") -> Path:
     out_template = os.path.join(temp_dir, "download.%(ext)s")
+
+    if mode == "mp3_direct":
+        import subprocess
+        src_path = os.path.join(temp_dir, "source.mp4")
+        mp3_path = os.path.join(temp_dir, "audio.mp3")
+        with httpx.Client(follow_redirects=True, timeout=45.0) as client:
+            resp = client.get(validated_url)
+            resp.raise_for_status()
+            with open(src_path, "wb") as f:
+                f.write(resp.content)
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", src_path, "-vn", "-ab", "192k", mp3_path],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return Path(mp3_path)
+
     ydl_opts = base_ydl_opts(noplaylist=True, socket_timeout=30)
     ydl_opts["outtmpl"] = out_template
-    if format_id:
+
+    if (mode == "mp3" or format_id == "mp3_extract") and FFMPEG_AVAILABLE:
+        ydl_opts["format"] = "bestaudio/best"
+        ydl_opts["postprocessors"] = [
+            {
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": "192",
+            }
+        ]
+    elif format_id:
         ydl_opts["format"] = format_id
         if "+" in format_id and FFMPEG_AVAILABLE:
             ydl_opts["merge_output_format"] = "mp4"
+            # Ensure AAC audio + faststart so merged MP4 plays with sound on Android & iOS
+            ydl_opts["postprocessor_args"] = {"merger": ["-c:v", "copy", "-c:a", "aac", "-movflags", "+faststart"]}
     else:
         ydl_opts["format"] = "best[ext=mp4]/best"
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         ydl.download([validated_url])
 
-    files = [f for f in Path(temp_dir).iterdir() if f.is_file()]
+    files = [f for f in Path(temp_dir).iterdir() if f.is_file() and f.suffix != ".part"]
     if not files:
         raise HTTPException(status_code=500, detail="Download completed but no output file was produced.")
     return files[0]
@@ -690,11 +765,11 @@ async def download_media(
             headers={"Content-Disposition": f'attachment; filename="{filename}"'},
         )
 
-    # Media download via yt-dlp into a temporary directory, cleaned up after streaming
+    # Media download via yt-dlp (or ffmpeg MP3 extraction) into a temporary directory
     temp_dir = tempfile.mkdtemp(prefix="ytsave_")
     try:
         async with DOWNLOAD_SEMAPHORE:
-            downloaded_file = await asyncio.to_thread(_download_media_sync, validated_url, format_id, temp_dir)
+            downloaded_file = await asyncio.to_thread(_download_media_sync, validated_url, format_id, temp_dir, mode)
 
         actual_ext = downloaded_file.suffix.lstrip(".") or safe_ext
         download_name = f"{safe_title}.{actual_ext}"

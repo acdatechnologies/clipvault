@@ -181,10 +181,16 @@ function renderFormats() {
 
     const dlBtn = document.createElement("a");
     dlBtn.className = "dl-action";
+    let dlMode = "media";
+    if (activeTab === "images") dlMode = "image";
+    else if (item.extract_mp3 && item.direct_url) dlMode = "mp3_direct";
+    else if (item.extract_mp3) dlMode = "mp3";
+    else if (item.direct_url) dlMode = "direct";
+
     const params = new URLSearchParams({
       url: activeTab === "images" ? item.url : (item.direct_url || item.source_url || currentData.webpage_url),
-      mode: activeTab === "images" ? "image" : (item.direct_url ? "direct" : "media"),
-      title: currentData.title || "ytsave_media",
+      mode: dlMode,
+      title: currentData.title || "clipvault_media",
       ext: item.ext || "mp4",
     });
     if (item.format_id) params.set("format_id", item.format_id);

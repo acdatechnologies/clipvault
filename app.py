@@ -909,6 +909,12 @@ def _extract_youtube_rapidapi(url: str) -> Optional[dict[str, Any]]:
 
 
 def _extract_info_sync(url: str, platform: str, is_ig_story: bool) -> dict[str, Any]:
+    # On 512 MB cloud containers, try lightweight RapidAPI for YouTube first to avoid yt-dlp+node OOM & IP blocks
+    if platform == "youtube" and YT_RAPIDAPI_KEY and YT_RAPIDAPI_URL:
+        yt_rapid = _extract_youtube_rapidapi(url)
+        if yt_rapid:
+            return yt_rapid
+
     ydl_opts = base_ydl_opts(noplaylist=not is_ig_story, socket_timeout=20)
     ydl_opts["skip_download"] = True
     ydl_opts["extract_flat"] = False
@@ -961,6 +967,23 @@ def _extract_info_sync(url: str, platform: str, is_ig_story: bool) -> dict[str, 
         return extract_og_fallback(url, platform)
 
 
+def _stream_to_file(
+    url: str,
+    dest_path: str,
+    timeout: float = 60.0,
+    headers: Optional[dict[str, str]] = None,
+) -> Optional[str]:
+    """Stream a remote file to disk in 64 KB chunks to avoid buffering large videos in RAM."""
+    with httpx.Client(follow_redirects=True, timeout=timeout, headers=headers) as client:
+        with client.stream("GET", url) as resp:
+            resp.raise_for_status()
+            with open(dest_path, "wb") as f:
+                for chunk in resp.iter_bytes(chunk_size=65536):
+                    if chunk:
+                        f.write(chunk)
+            return resp.headers.get("content-type")
+
+
 def _download_media_sync(
     validated_url: str,
     format_id: Optional[str],
@@ -976,15 +999,8 @@ def _download_media_sync(
         a_path = os.path.join(temp_dir, "audio.m4a")
         out_path = os.path.join(temp_dir, "merged.mp4")
         validated_audio = validate_public_url(audio_url)
-        with httpx.Client(follow_redirects=True, timeout=45.0) as client:
-            rv = client.get(validated_url)
-            rv.raise_for_status()
-            with open(v_path, "wb") as fv:
-                fv.write(rv.content)
-            ra = client.get(validated_audio)
-            ra.raise_for_status()
-            with open(a_path, "wb") as fa:
-                fa.write(ra.content)
+        _stream_to_file(validated_url, v_path, timeout=90.0)
+        _stream_to_file(validated_audio, a_path, timeout=90.0)
         subprocess.run(
             ["ffmpeg", "-y", "-i", v_path, "-i", a_path, "-c:v", "copy", "-c:a", "aac", "-movflags", "+faststart", out_path],
             check=True,
@@ -997,11 +1013,7 @@ def _download_media_sync(
         import subprocess
         src_path = os.path.join(temp_dir, "source.mp4")
         mp3_path = os.path.join(temp_dir, "audio.mp3")
-        with httpx.Client(follow_redirects=True, timeout=45.0) as client:
-            resp = client.get(validated_url)
-            resp.raise_for_status()
-            with open(src_path, "wb") as f:
-                f.write(resp.content)
+        _stream_to_file(validated_url, src_path, timeout=90.0)
         subprocess.run(
             ["ffmpeg", "-y", "-i", src_path, "-vn", "-ab", "192k", mp3_path],
             check=True,
@@ -1058,11 +1070,7 @@ def _download_media_sync(
                 if rapid and rapid.get("video_formats"):
                     direct_url = rapid["video_formats"][0]["direct_url"]
                     dl_path = os.path.join(temp_dir, "instagram.mp4")
-                    with httpx.Client(follow_redirects=True, timeout=45.0) as client:
-                        resp = client.get(direct_url)
-                        resp.raise_for_status()
-                        with open(dl_path, "wb") as f:
-                            f.write(resp.content)
+                    _stream_to_file(direct_url, dl_path, timeout=90.0)
                     return Path(dl_path)
             raise
 
@@ -1117,21 +1125,23 @@ async def download_media(
                 "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
             )
         }
+        temp_dir = tempfile.mkdtemp(prefix="ytsave_direct_")
+        filename = f"{safe_title}.{safe_ext}"
+        dest_path = os.path.join(temp_dir, filename)
         try:
-            async with httpx.AsyncClient(follow_redirects=True, timeout=30.0, headers=headers) as client:
-                resp = await client.get(validated_url)
-                resp.raise_for_status()
-                content = resp.content
-                default_mime = "video/mp4" if safe_ext == "mp4" else "image/jpeg"
-                content_type = resp.headers.get("content-type") or mimetypes.guess_type(f"file.{safe_ext}")[0] or default_mime
+            async with DOWNLOAD_SEMAPHORE:
+                resp_ct = await asyncio.to_thread(_stream_to_file, validated_url, dest_path, 90.0, headers)
+            default_mime = "video/mp4" if safe_ext == "mp4" else "image/jpeg"
+            content_type = resp_ct or mimetypes.guess_type(filename)[0] or default_mime
         except Exception as exc:
+            shutil.rmtree(temp_dir, ignore_errors=True)
             raise HTTPException(status_code=502, detail=f"Failed to download media: {exc}")
 
-        filename = f"{safe_title}.{safe_ext}"
-        return StreamingResponse(
-            iter([content]),
+        return FileResponse(
+            path=dest_path,
             media_type=content_type,
-            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+            filename=filename,
+            background=BackgroundTask(shutil.rmtree, temp_dir, True),
         )
 
     # Media download via yt-dlp (or ffmpeg MP3/merge extraction) into a temporary directory

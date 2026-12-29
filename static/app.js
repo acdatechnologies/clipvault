@@ -281,7 +281,17 @@ form.addEventListener("submit", async (e) => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ url }),
     });
-    const data = await res.json();
+    const rawText = await res.text();
+    let data;
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      throw new Error(
+        res.status >= 500
+          ? "Server is waking up or busy (502/504). Please wait a few seconds and try again."
+          : "Unexpected non-JSON response from server. Please try again."
+      );
+    }
     if (!res.ok) {
       throw new Error(data.detail || "Unable to fetch media info.");
     }

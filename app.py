@@ -25,7 +25,10 @@ from starlette.background import BackgroundTask
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 STATIC_DIR = BASE_DIR / "static"
-COOKIES_FILE = BASE_DIR / "cookies.txt"
+COOKIES_FILE = next(
+    (p for p in (BASE_DIR / "cookies.txt", Path("/etc/secrets/cookies.txt")) if p.exists()),
+    BASE_DIR / "cookies.txt",
+)
 FFMPEG_AVAILABLE = shutil.which("ffmpeg") is not None
 
 RAPIDAPI_KEY = os.getenv("RAPIDAPI_KEY", "").strip()

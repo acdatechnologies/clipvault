@@ -72,7 +72,7 @@ def base_ydl_opts(noplaylist: bool = True, socket_timeout: int = 20) -> dict[str
     }
     if NODE_AVAILABLE:
         opts["js_runtimes"] = {"node": {}}
-        opts["remote_components"] = ["ejs:github"]
+    opts["remote_components"] = ["ejs:github"]
     if COOKIES_FILE is not None and COOKIES_FILE.exists():
         opts["cookiefile"] = str(COOKIES_FILE)
     if PROXY_URL:

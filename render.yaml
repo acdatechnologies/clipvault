@@ -16,8 +16,8 @@ services:
       - key: YT_RAPIDAPI_KEY
         sync: false
       - key: YT_RAPIDAPI_HOST
-        sync: false
+        value: youtube-media-downloader.p.rapidapi.com
       - key: YT_RAPIDAPI_URL
-        sync: false
+        value: https://youtube-media-downloader.p.rapidapi.com/v2/video/details
       - key: YT_RAPIDAPI_PARAM
-        value: id
+        value: videoId

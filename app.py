@@ -568,6 +568,7 @@ async def health():
         "cookies_configured": bool(COOKIES_FILE and COOKIES_FILE.exists()),
         "rapidapi_configured": bool(RAPIDAPI_KEY and RAPIDAPI_URL),
         "yt_rapidapi_configured": bool(YT_RAPIDAPI_KEY and YT_RAPIDAPI_URL),
+        "proxy_configured": bool(PROXY_URL),
     }
 
 
@@ -941,8 +942,7 @@ def _extract_info_sync(url: str, platform: str, is_ig_story: bool) -> dict[str, 
             raise HTTPException(
                 status_code=422,
                 detail=(
-                    "YouTube blocked this cloud server IP (bot check / 429 rate limit). "
-                    "YouTube works on local PC/VPS IPs or with a CDN-proxied YouTube API."
+                    f"YouTube extraction failed on server: {str(exc)[:220]}"
                 ),
             )
         if platform == "instagram" and any(

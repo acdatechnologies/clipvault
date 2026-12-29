@@ -25,10 +25,20 @@ from starlette.background import BackgroundTask
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 STATIC_DIR = BASE_DIR / "static"
-COOKIES_FILE = next(
+_RAW_COOKIES_FILE = next(
     (p for p in (BASE_DIR / "cookies.txt", Path("/etc/secrets/cookies.txt")) if p.exists()),
-    BASE_DIR / "cookies.txt",
+    None,
 )
+# Render Secret Files (/etc/secrets/...) are read-only, while yt-dlp writes back to cookiefile.
+# Copy to a writable temp path so yt-dlp never hits Errno 30 (Read-only file system).
+COOKIES_FILE: Optional[Path] = None
+if _RAW_COOKIES_FILE is not None:
+    writable_cookies = Path(tempfile.gettempdir()) / "clipvault_cookies.txt"
+    try:
+        shutil.copyfile(_RAW_COOKIES_FILE, writable_cookies)
+        COOKIES_FILE = writable_cookies
+    except Exception:
+        COOKIES_FILE = _RAW_COOKIES_FILE
 FFMPEG_AVAILABLE = shutil.which("ffmpeg") is not None
 
 RAPIDAPI_KEY = os.getenv("RAPIDAPI_KEY", "").strip()
@@ -56,7 +66,7 @@ def base_ydl_opts(noplaylist: bool = True, socket_timeout: int = 20) -> dict[str
         "noplaylist": noplaylist,
         "socket_timeout": socket_timeout,
     }
-    if COOKIES_FILE.exists():
+    if COOKIES_FILE is not None and COOKIES_FILE.exists():
         opts["cookiefile"] = str(COOKIES_FILE)
     return opts
 
@@ -511,7 +521,7 @@ async def health():
         "status": "ok",
         "yt_dlp_version": yt_dlp.version.__version__,
         "ffmpeg_available": FFMPEG_AVAILABLE,
-        "cookies_configured": COOKIES_FILE.exists(),
+        "cookies_configured": bool(COOKIES_FILE and COOKIES_FILE.exists()),
         "rapidapi_configured": bool(RAPIDAPI_KEY and RAPIDAPI_URL),
         "yt_rapidapi_configured": bool(YT_RAPIDAPI_KEY and YT_RAPIDAPI_URL),
     }

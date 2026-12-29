@@ -872,22 +872,33 @@ def _extract_info_sync(url: str, platform: str, is_ig_story: bool) -> dict[str, 
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
             if not info:
+                if platform == "youtube":
+                    yt_rapid = _extract_youtube_rapidapi(url)
+                    if yt_rapid:
+                        return yt_rapid
+                    raise HTTPException(status_code=422, detail="Could not extract YouTube video formats from this server IP.")
                 return extract_og_fallback(url, platform)
             parsed = parse_ytdlp_info(info, platform, url)
-            if not parsed["video_formats"] and not parsed["audio_formats"] and not parsed["images"]:
-                return extract_og_fallback(url, platform)
+            if not parsed["video_formats"] and not parsed["audio_formats"]:
+                if platform == "youtube":
+                    yt_rapid = _extract_youtube_rapidapi(url)
+                    if yt_rapid:
+                        return yt_rapid
+                    raise HTTPException(status_code=422, detail="No YouTube video or audio formats were returned by this server IP.")
+                if not parsed["images"]:
+                    return extract_og_fallback(url, platform)
             return parsed
     except yt_dlp.utils.DownloadError as exc:
         err_msg = str(exc).lower()
-        if platform == "youtube" and any(k in err_msg for k in ("sign in", "bot", "cookies")):
+        if platform == "youtube":
             yt_rapid = _extract_youtube_rapidapi(url)
             if yt_rapid:
                 return yt_rapid
             raise HTTPException(
                 status_code=422,
                 detail=(
-                    "YouTube blocked this server IP with a bot check. "
-                    "Add YT_RAPIDAPI_URL + YT_RAPIDAPI_KEY (or YouTube cookies.txt) in Render Environment to enable YouTube."
+                    "YouTube blocked this cloud server IP (bot check / 429 rate limit). "
+                    "YouTube works on local PC/VPS IPs or with a CDN-proxied YouTube API."
                 ),
             )
         if platform == "instagram" and any(

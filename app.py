@@ -50,6 +50,7 @@ YT_RAPIDAPI_KEY = os.getenv("YT_RAPIDAPI_KEY", "").strip() or RAPIDAPI_KEY
 YT_RAPIDAPI_HOST = os.getenv("YT_RAPIDAPI_HOST", "").strip()
 YT_RAPIDAPI_URL = os.getenv("YT_RAPIDAPI_URL", "").strip()
 YT_RAPIDAPI_PARAM = os.getenv("YT_RAPIDAPI_PARAM", "url").strip() or "url"
+PROXY_URL = os.getenv("PROXY_URL", "").strip()
 
 # Concurrency controls & short-lived metadata cache for multi-user traffic
 INFO_SEMAPHORE = asyncio.Semaphore(16)
@@ -68,6 +69,8 @@ def base_ydl_opts(noplaylist: bool = True, socket_timeout: int = 20) -> dict[str
     }
     if COOKIES_FILE is not None and COOKIES_FILE.exists():
         opts["cookiefile"] = str(COOKIES_FILE)
+    if PROXY_URL:
+        opts["proxy"] = PROXY_URL
     return opts
 
 app = FastAPI(title="ClipVault All-in-One Media Downloader", version="1.0.0")

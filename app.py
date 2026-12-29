@@ -381,7 +381,7 @@ def parse_ytdlp_info(info: dict[str, Any], platform: str, fallback_url: str) -> 
             filesize = fmt.get("filesize") or fmt.get("filesize_approx")
             video_formats.append(
                 {
-                    "format_id": f"{fmt_id}+bestaudio[ext=m4a]/bestaudio",
+                    "format_id": f"{fmt_id}+bestaudio[ext=m4a]/bestaudio/best",
                     "ext": "mp4",
                     "quality": f"{quality_label} HD",
                     "height": height,
@@ -695,8 +695,30 @@ def _download_media_sync(validated_url: str, format_id: Optional[str], temp_dir:
     else:
         ydl_opts["format"] = "best[ext=mp4]/best"
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        ydl.download([validated_url])
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            ydl.download([validated_url])
+    except yt_dlp.utils.DownloadError:
+        # Fallback to best combined format if specific format_id is unavailable
+        fallback_opts = base_ydl_opts(noplaylist=True, socket_timeout=30)
+        fallback_opts["outtmpl"] = out_template
+        fallback_opts["format"] = "best[ext=mp4]/best"
+        try:
+            with yt_dlp.YoutubeDL(fallback_opts) as ydl:
+                ydl.download([validated_url])
+        except yt_dlp.utils.DownloadError:
+            if detect_platform(validated_url) == "instagram":
+                rapid = _extract_instagram_rapidapi(validated_url)
+                if rapid and rapid.get("video_formats"):
+                    direct_url = rapid["video_formats"][0]["direct_url"]
+                    dl_path = os.path.join(temp_dir, "instagram.mp4")
+                    with httpx.Client(follow_redirects=True, timeout=45.0) as client:
+                        resp = client.get(direct_url)
+                        resp.raise_for_status()
+                        with open(dl_path, "wb") as f:
+                            f.write(resp.content)
+                    return Path(dl_path)
+            raise
 
     files = [f for f in Path(temp_dir).iterdir() if f.is_file() and f.suffix != ".part"]
     if not files:

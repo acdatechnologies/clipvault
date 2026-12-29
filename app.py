@@ -33,6 +33,11 @@ RAPIDAPI_HOST = os.getenv("RAPIDAPI_HOST", "").strip()
 RAPIDAPI_URL = os.getenv("RAPIDAPI_URL", "").strip()
 RAPIDAPI_PARAM = os.getenv("RAPIDAPI_PARAM", "url").strip() or "url"
 
+YT_RAPIDAPI_KEY = os.getenv("YT_RAPIDAPI_KEY", "").strip() or RAPIDAPI_KEY
+YT_RAPIDAPI_HOST = os.getenv("YT_RAPIDAPI_HOST", "").strip()
+YT_RAPIDAPI_URL = os.getenv("YT_RAPIDAPI_URL", "").strip()
+YT_RAPIDAPI_PARAM = os.getenv("YT_RAPIDAPI_PARAM", "url").strip() or "url"
+
 # Concurrency controls & short-lived metadata cache for multi-user traffic
 INFO_SEMAPHORE = asyncio.Semaphore(16)
 DOWNLOAD_SEMAPHORE = asyncio.Semaphore(8)
@@ -502,6 +507,7 @@ async def health():
         "ffmpeg_available": FFMPEG_AVAILABLE,
         "cookies_configured": COOKIES_FILE.exists(),
         "rapidapi_configured": bool(RAPIDAPI_KEY and RAPIDAPI_URL),
+        "yt_rapidapi_configured": bool(YT_RAPIDAPI_KEY and YT_RAPIDAPI_URL),
     }
 
 
@@ -614,6 +620,139 @@ def _extract_instagram_rapidapi(url: str) -> Optional[dict[str, Any]]:
     }
 
 
+def _extract_youtube_id(url: str) -> Optional[str]:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if "youtu.be" in host:
+        return parsed.path.strip("/").split("/")[0] or None
+    if "/shorts/" in parsed.path:
+        parts = [p for p in parsed.path.split("/") if p]
+        if len(parts) >= 2 and parts[0] == "shorts":
+            return parts[1]
+    m = re.search(r"[?&]v=([A-Za-z0-9_-]{11})", url)
+    return m.group(1) if m else None
+
+
+def _extract_youtube_rapidapi(url: str) -> Optional[dict[str, Any]]:
+    """Fallback to a configured RapidAPI YouTube Downloader when cloud IPs hit YouTube bot checks."""
+    if not (YT_RAPIDAPI_KEY and YT_RAPIDAPI_URL):
+        return None
+
+    host = YT_RAPIDAPI_HOST or (urlparse(YT_RAPIDAPI_URL).hostname or "")
+    headers = {
+        "x-rapidapi-key": YT_RAPIDAPI_KEY,
+        "x-rapidapi-host": host,
+    }
+    param_val = url
+    if YT_RAPIDAPI_PARAM.lower() in ("id", "videoid", "video_id"):
+        vid_id = _extract_youtube_id(url)
+        if not vid_id:
+            return None
+        param_val = vid_id
+
+    try:
+        with httpx.Client(follow_redirects=True, timeout=25.0, headers=headers) as client:
+            resp = client.get(YT_RAPIDAPI_URL, params={YT_RAPIDAPI_PARAM: param_val})
+            resp.raise_for_status()
+            data = resp.json()
+    except Exception:
+        return None
+
+    video_formats: list[dict[str, Any]] = []
+    audio_formats: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    title = "YouTube Video"
+    uploader = "YouTube"
+    thumb: Optional[str] = None
+
+    def walk(node: Any) -> None:
+        nonlocal title, uploader, thumb
+        if isinstance(node, dict):
+            if isinstance(node.get("title"), str) and node["title"].strip():
+                title = node["title"].strip()
+            for a_key in ("author", "channelTitle", "uploader"):
+                if isinstance(node.get(a_key), str) and node[a_key].strip():
+                    uploader = node[a_key].strip()
+            for t_key in ("thumbnail", "thumb", "cover"):
+                val_t = node.get(t_key)
+                if isinstance(val_t, str) and val_t.startswith("http") and not thumb:
+                    thumb = val_t
+
+            mime = str(node.get("mimeType") or node.get("type") or "").lower()
+            quality_lbl = str(node.get("qualityLabel") or node.get("quality") or "").strip()
+            for u_key in ("url", "download_url", "link", "video_url"):
+                val = node.get(u_key)
+                if not (isinstance(val, str) and val.startswith("http")) or val in seen_urls:
+                    continue
+                if "audio" in mime or any(ext in val.lower() for ext in (".mp3", ".m4a")):
+                    seen_urls.add(val)
+                    ext = "mp3" if ".mp3" in val.lower() or "mpeg" in mime else "m4a"
+                    audio_formats.append(
+                        {
+                            "format_id": f"yt_rapid_a{len(audio_formats) + 1}",
+                            "ext": ext,
+                            "quality": quality_lbl or f"{ext.upper()} Audio",
+                            "abr": 192,
+                            "filesize": None,
+                            "direct_url": val,
+                        }
+                    )
+                elif "video" in mime or ".mp4" in val.lower() or quality_lbl:
+                    seen_urls.add(val)
+                    h_match = re.search(r"(\d{3,4})p", quality_lbl)
+                    height = int(h_match.group(1)) if h_match else 720
+                    video_formats.append(
+                        {
+                            "format_id": f"yt_rapid_v{len(video_formats) + 1}",
+                            "ext": "mp4",
+                            "quality": quality_lbl or f"{height}p",
+                            "height": height,
+                            "resolution": quality_lbl or f"{height}p",
+                            "filesize": None,
+                            "has_audio": True,
+                            "direct_url": val,
+                        }
+                    )
+
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    walk(data)
+    if not video_formats and not audio_formats:
+        return None
+
+    video_formats.sort(key=lambda x: x["height"], reverse=True)
+    if FFMPEG_AVAILABLE and video_formats and not audio_formats:
+        audio_formats.append(
+            {
+                "format_id": "mp3_extract",
+                "ext": "mp3",
+                "quality": "192 kbps MP3",
+                "abr": 192,
+                "filesize": None,
+                "direct_url": video_formats[0]["direct_url"],
+                "extract_mp3": True,
+            }
+        )
+
+    images = [{"label": "HD Thumbnail", "ext": "jpg", "url": thumb}] if thumb else []
+    return {
+        "title": title,
+        "uploader": uploader,
+        "duration": None,
+        "thumbnail": thumb,
+        "platform": "youtube",
+        "webpage_url": url,
+        "ffmpeg_available": FFMPEG_AVAILABLE,
+        "video_formats": video_formats[:10],
+        "audio_formats": audio_formats[:6],
+        "images": images,
+    }
+
+
 def _extract_info_sync(url: str, platform: str, is_ig_story: bool) -> dict[str, Any]:
     ydl_opts = base_ydl_opts(noplaylist=not is_ig_story, socket_timeout=20)
     ydl_opts["skip_download"] = True
@@ -631,11 +770,14 @@ def _extract_info_sync(url: str, platform: str, is_ig_story: bool) -> dict[str, 
     except yt_dlp.utils.DownloadError as exc:
         err_msg = str(exc).lower()
         if platform == "youtube" and any(k in err_msg for k in ("sign in", "bot", "cookies")):
+            yt_rapid = _extract_youtube_rapidapi(url)
+            if yt_rapid:
+                return yt_rapid
             raise HTTPException(
                 status_code=422,
                 detail=(
                     "YouTube blocked this server IP with a bot check. "
-                    "Add YouTube cookies to 'cookies.txt' (or Render Secret Files) to enable YouTube on cloud servers."
+                    "Add YT_RAPIDAPI_URL + YT_RAPIDAPI_KEY (or YouTube cookies.txt) in Render Environment to enable YouTube."
                 ),
             )
         if platform == "instagram" and any(

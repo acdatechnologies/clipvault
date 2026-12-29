@@ -13,3 +13,11 @@ services:
         sync: false
       - key: RAPIDAPI_PARAM
         value: url
+      - key: YT_RAPIDAPI_KEY
+        sync: false
+      - key: YT_RAPIDAPI_HOST
+        sync: false
+      - key: YT_RAPIDAPI_URL
+        sync: false
+      - key: YT_RAPIDAPI_PARAM
+        value: id

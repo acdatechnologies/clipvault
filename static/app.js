@@ -185,6 +185,7 @@ function renderFormats() {
     if (activeTab === "images") dlMode = "image";
     else if (item.extract_mp3 && item.direct_url) dlMode = "mp3_direct";
     else if (item.extract_mp3) dlMode = "mp3";
+    else if (item.direct_url && item.audio_url) dlMode = "merge_direct";
     else if (item.direct_url) dlMode = "direct";
 
     const params = new URLSearchParams({
@@ -193,6 +194,7 @@ function renderFormats() {
       title: currentData.title || "clipvault_media",
       ext: item.ext || "mp4",
     });
+    if (item.audio_url) params.set("audio_url", item.audio_url);
     if (item.format_id) params.set("format_id", item.format_id);
 
     dlBtn.href = `/api/download?${params.toString()}`;

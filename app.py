@@ -651,8 +651,11 @@ def _extract_youtube_rapidapi(url: str) -> Optional[dict[str, Any]]:
         param_val = vid_id
 
     try:
+        params = {YT_RAPIDAPI_PARAM: param_val}
+        if "youtube-media-downloader.p.rapidapi.com" in YT_RAPIDAPI_URL:
+            params.update({"urlAccess": "normal", "videos": "auto", "audios": "auto"})
         with httpx.Client(follow_redirects=True, timeout=25.0, headers=headers) as client:
-            resp = client.get(YT_RAPIDAPI_URL, params={YT_RAPIDAPI_PARAM: param_val})
+            resp = client.get(YT_RAPIDAPI_URL, params=params)
             resp.raise_for_status()
             data = resp.json()
     except Exception:
@@ -664,6 +667,97 @@ def _extract_youtube_rapidapi(url: str) -> Optional[dict[str, Any]]:
     title = "YouTube Video"
     uploader = "YouTube"
     thumb: Optional[str] = None
+
+    # Dedicated parser for youtube-media-downloader.p.rapidapi.com/v2/video/details
+    if isinstance(data, dict) and ("videos" in data or "audios" in data):
+        title = (data.get("title") or title).strip()
+        channel = data.get("channel") or {}
+        if isinstance(channel, dict) and channel.get("name"):
+            uploader = str(channel["name"]).strip()
+        thumbs = data.get("thumbnails") or []
+        if isinstance(thumbs, list) and thumbs:
+            last_t = thumbs[-1]
+            if isinstance(last_t, dict) and last_t.get("url"):
+                thumb = last_t["url"]
+
+        raw_auds = (data.get("audios") or {}).get("items") or []
+        best_m4a_url: Optional[str] = None
+        for idx, a in enumerate(raw_auds, start=1):
+            a_url = a.get("url")
+            if not (isinstance(a_url, str) and a_url.startswith("http")) or a_url in seen_urls:
+                continue
+            seen_urls.add(a_url)
+            ext = (a.get("extension") or "m4a").lower()
+            if ext == "m4a" and not best_m4a_url:
+                best_m4a_url = a_url
+            audio_formats.append(
+                {
+                    "format_id": f"yt_aud_{idx}",
+                    "ext": ext,
+                    "quality": f"{ext.upper()} Audio",
+                    "abr": 128,
+                    "filesize": a.get("sizeText"),
+                    "direct_url": a_url,
+                }
+            )
+
+        raw_vids = (data.get("videos") or {}).get("items") or []
+        seen_q: set[str] = set()
+        for idx, v in enumerate(raw_vids, start=1):
+            v_url = v.get("url")
+            ext = (v.get("extension") or "mp4").lower()
+            if not (isinstance(v_url, str) and v_url.startswith("http")) or ext != "mp4":
+                continue
+            q = str(v.get("quality") or "720p").strip()
+            has_audio = bool(v.get("hasAudio"))
+            if q in seen_q:
+                continue
+            seen_q.add(q)
+            h_match = re.search(r"(\d{3,4})p", q)
+            height = int(h_match.group(1)) if h_match else 720
+            can_merge = (not has_audio) and FFMPEG_AVAILABLE and bool(best_m4a_url)
+            video_formats.append(
+                {
+                    "format_id": f"yt_vid_{idx}",
+                    "ext": "mp4",
+                    "quality": q,
+                    "height": height,
+                    "resolution": q,
+                    "filesize": v.get("sizeText"),
+                    "has_audio": has_audio or can_merge,
+                    "direct_url": v_url,
+                    "audio_url": best_m4a_url if can_merge else None,
+                }
+            )
+
+        if FFMPEG_AVAILABLE and (best_m4a_url or video_formats):
+            audio_formats.insert(
+                0,
+                {
+                    "format_id": "mp3_extract",
+                    "ext": "mp3",
+                    "quality": "192 kbps MP3",
+                    "abr": 192,
+                    "filesize": None,
+                    "direct_url": best_m4a_url or video_formats[0]["direct_url"],
+                    "extract_mp3": True,
+                },
+            )
+
+        if video_formats or audio_formats:
+            images = [{"label": "HD Thumbnail", "ext": "jpg", "url": thumb}] if thumb else []
+            return {
+                "title": title,
+                "uploader": uploader,
+                "duration": None,
+                "thumbnail": thumb,
+                "platform": "youtube",
+                "webpage_url": url,
+                "ffmpeg_available": FFMPEG_AVAILABLE,
+                "video_formats": video_formats[:10],
+                "audio_formats": audio_formats[:6],
+                "images": images,
+            }
 
     def walk(node: Any) -> None:
         nonlocal title, uploader, thumb
@@ -796,8 +890,37 @@ def _extract_info_sync(url: str, platform: str, is_ig_story: bool) -> dict[str, 
         return extract_og_fallback(url, platform)
 
 
-def _download_media_sync(validated_url: str, format_id: Optional[str], temp_dir: str, mode: str = "media") -> Path:
+def _download_media_sync(
+    validated_url: str,
+    format_id: Optional[str],
+    temp_dir: str,
+    mode: str = "media",
+    audio_url: Optional[str] = None,
+) -> Path:
     out_template = os.path.join(temp_dir, "download.%(ext)s")
+
+    if mode == "merge_direct" and audio_url and FFMPEG_AVAILABLE:
+        import subprocess
+        v_path = os.path.join(temp_dir, "video.mp4")
+        a_path = os.path.join(temp_dir, "audio.m4a")
+        out_path = os.path.join(temp_dir, "merged.mp4")
+        validated_audio = validate_public_url(audio_url)
+        with httpx.Client(follow_redirects=True, timeout=45.0) as client:
+            rv = client.get(validated_url)
+            rv.raise_for_status()
+            with open(v_path, "wb") as fv:
+                fv.write(rv.content)
+            ra = client.get(validated_audio)
+            ra.raise_for_status()
+            with open(a_path, "wb") as fa:
+                fa.write(ra.content)
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", v_path, "-i", a_path, "-c:v", "copy", "-c:a", "aac", "-movflags", "+faststart", out_path],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return Path(out_path)
 
     if mode == "mp3_direct":
         import subprocess
@@ -898,6 +1021,7 @@ async def download_media(
     url: str = Query(..., description="Original media page URL or direct image URL"),
     mode: str = Query("media", description="'media' for yt-dlp stream or 'image' for direct image"),
     format_id: Optional[str] = Query(None),
+    audio_url: Optional[str] = Query(None),
     title: str = Query("media"),
     ext: str = Query("mp4"),
 ):
@@ -929,11 +1053,11 @@ async def download_media(
             headers={"Content-Disposition": f'attachment; filename="{filename}"'},
         )
 
-    # Media download via yt-dlp (or ffmpeg MP3 extraction) into a temporary directory
+    # Media download via yt-dlp (or ffmpeg MP3/merge extraction) into a temporary directory
     temp_dir = tempfile.mkdtemp(prefix="ytsave_")
     try:
         async with DOWNLOAD_SEMAPHORE:
-            downloaded_file = await asyncio.to_thread(_download_media_sync, validated_url, format_id, temp_dir, mode)
+            downloaded_file = await asyncio.to_thread(_download_media_sync, validated_url, format_id, temp_dir, mode, audio_url)
 
         actual_ext = downloaded_file.suffix.lstrip(".") or safe_ext
         download_name = f"{safe_title}.{actual_ext}"
